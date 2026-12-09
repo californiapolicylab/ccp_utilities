@@ -1,5 +1,5 @@
 *! ccp_query.ado
-*! Version 1.8.1
+*! Version 1.9.0
 *! Executes ODBC SQL queries across quarterly data archives
 *! Archives are named by scope (ca/national), quarter-month (MMYYYY), and source
 *! (attribute, trade, inquiry, public)
@@ -66,6 +66,23 @@
 *!        zip_cd from both attribute and the crosswalk) is now selected as
 *!        <column>_<alias> instead of producing a duplicate column, which
 *!        made the ODBC load fail.
+*!
+*! CHANGELOG (1.9.0):
+*!   NEW:  extra_require(alias1 alias2 ...) keeps only records that match at
+*!        least one row of the listed extra tables (e.g. a CDSS ebid-ctk
+*!        crosswalk, or a voter file). Each entry names an extra table by
+*!        its alias or its table name; the table must also be listed in
+*!        extra_tables(), and it is matched on its extra_keys() block against
+*!        the primary source, exactly as the join is. The match is an EXISTS
+*!        condition in the WHERE clause (a semi-join), so the requirement
+*!        itself never duplicates rows, however many rows a person has in
+*!        the table. Pulling columns from a table that is not 1:1 on its
+*!        keys still repeats rows, as before. See section 2b.
+*!   CHANGED: an extra table is now LEFT JOINed only if the driver file pulls
+*!        at least one column from it. A table listed only to filter on (in
+*!        extra_require()) is not joined at all. An extra table with no
+*!        driver-file columns and no extra_require() entry did nothing but
+*!        possibly repeat rows; it is now skipped with a NOTE.
 *!
 *! CHANGELOG (1.8.1):
 *!   FIX:  basic_cleaning's tradeline collapse kept only by() variables named
@@ -152,6 +169,7 @@
 *!                   [append_existing(path) subsample(pct) basic_cleaning
 *!                   extra_tables(tbl1 tbl2 ...) extra_keys(k1 k2 | k3 ...)
 *!                   extra_aliases(alias1 alias2 ...)
+*!                   extra_require(alias1 alias2 ...)
 *!                   parquet pqsave_options(string)
 *!                   filter_file(path.csv) filter_table(tbl)
 *!                   filter_mode(ever|archive)
@@ -177,7 +195,8 @@ program define ccp_query
         EXTRA_tables(string)    /// NEW: space-separated list of additional (non-hard-coded) table names to LEFT JOIN
         EXTRA_keys(string)      /// NEW: join key(s) for extra_tables(); one space-separated block per table, blocks separated by "|"
         EXTRA_aliases(string)   /// NEW: optional SQL aliases for extra_tables(), space-separated, parallel list (defaults to table name)
-        PARQuet                 /// NEW (1.3.0): save quarterly archive files as .parquet instead of .dta
+        EXTRA_require(string)   /// NEW (1.9.0): extra tables (aliases or table names) a record must match to be kept
+        PARQuet                /// NEW (1.3.0): save quarterly archive files as .parquet instead of .dta
         PQSAVE_options(string)  /// NEW (1.3.0): extra options passed to pqsave (not name(), directory(), or replace)
         filter_file(string)     /// NEW (1.4.0): CSV with one column; header = filter-table column name, rows = values to keep
         filter_table(string)    /// NEW (1.4.0): table the filter values are looked up in (default constructed_data.addr_geo_xwalk)
@@ -393,6 +412,14 @@ program define ccp_query
     //       extra_aliases("a1 a2")          optional, parallel to
     //                                       extra_tables(); defaults to the
     //                                       table name itself
+    //       extra_require("a1")             NEW (1.9.0): optional; aliases
+    //                                       or table names of extra tables a
+    //                                       record must match (on the same
+    //                                       keys) to be kept. Added as
+    //                                       EXISTS conditions in section 6a,
+    //                                       so they never repeat rows. A
+    //                                       required table with no driver-
+    //                                       file columns is not joined.
     //
     //     This section only stores the parsed specification (extra_tblname_`k',
     //     extra_alias_`k', extra_keys_`k', extra_alias_list, n_extra_tables).
@@ -466,6 +493,11 @@ program define ccp_query
         // prefix), not colliding with built-in sources or each other
         local seen_aliases "attribute trade inquiry public `filter_alias' `loc_alias' `loc_g_alias' `loc_sources'"   /* CHANGED (1.4.0, 1.8.0): filter and location aliases reserved */
         foreach a of local extra_alias_list {
+            // NEW (1.9.0): ccp_req_* is reserved for extra_require() subqueries
+            if regexm("`a'", "^ccp_req_[0-9]+$") {
+                di as error `"extra table alias "`a'" is reserved. Supply extra_aliases() to set a different one."'
+                exit 198
+            }
             if !regexm("`a'", "^[a-z_][a-z0-9_]*$") | length("`a'") > 23 {
                 di as error `"extra table alias "`a'" is invalid: use letters, digits, and underscores only (max 23 characters). Supply extra_aliases() to set one explicitly."'
                 exit 198
@@ -488,7 +520,38 @@ program define ccp_query
                 di as error "extra_keys(): join-key block `k' (for table `extra_tblname_`k'') is empty."
                 exit 198
             }
+            local extra_req_`k' 0
         }
+
+        // NEW (1.9.0): extra_require(): which extra tables a record must
+        // match. Entries may be aliases or table names (case-insensitive).
+        // The EXISTS conditions are built per archive in section 6a.
+        local extra_req_list = lower(trim(`"`extra_require'"'))
+        foreach r of local extra_req_list {
+            local r_found 0
+            forvalues k = 1/`n_extra_tables' {
+                if "`r'" == "`extra_alias_`k''" | "`r'" == lower("`extra_tblname_`k''") {
+                    local extra_req_`k' 1
+                    local r_found 1
+                }
+            }
+            if !`r_found' {
+                di as error `"extra_require(): "`r'" is not an alias or table name listed in extra_tables() (aliases: `extra_alias_list')."'
+                exit 198
+            }
+        }
+        local n_extra_req 0
+        forvalues k = 1/`n_extra_tables' {
+            if `extra_req_`k'' {
+                local ++n_extra_req
+                if `n_extra_req' == 1 di as text _n "Records must match these extra tables (extra_require):"
+                di as text "  `extra_tblname_`k'' (alias `extra_alias_`k''), on: `extra_keys_`k''"
+            }
+        }
+    }
+    else if `"`extra_require'"' != "" {
+        di as error "extra_require() requires extra_tables() (and extra_keys())."
+        exit 198
     }
 
     // =========================================================================
@@ -1295,6 +1358,11 @@ program define ccp_query
             // (flexible join support). These tables are used verbatim (not
             // archive/scope-prefixed) and joined against primary_src on one
             // or more identically-named fields, ANDed together.
+            // CHANGED (1.9.0): an extra table is joined only if the driver
+            // file pulls columns from it. Tables in extra_require() also get
+            // an EXISTS condition (a semi-join, which never repeats rows),
+            // collected in extra_req_where and added to the WHERE clause.
+            local extra_req_where ""
             if `n_extra_tables' > 0 {
                 forvalues k = 1/`n_extra_tables' {
                     local tbl_lit "`extra_tblname_`k''"
@@ -1303,15 +1371,37 @@ program define ccp_query
                     if `"`dsel_`als''"' != "" {
                         local tbl_lit `"(SELECT * `dsel_`als'' FROM `tbl_lit')"'
                     }
-                    local on_parts ""
-                    foreach kk of local extra_keys_`k' {
-                        local on_parts "`on_parts' AND `primary_src'.`kk' = `als'.`kk'"
+
+                    if `"`varlist_`als''"' != "" {
+                        local on_parts ""
+                        foreach kk of local extra_keys_`k' {
+                            local on_parts "`on_parts' AND `primary_src'.`kk' = `als'.`kk'"
+                        }
+                        local on_parts = trim(substr(trim("`on_parts'"), 4, .))
+                        local join_clauses `"`join_clauses' LEFT JOIN `tbl_lit' AS `als' ON `on_parts'"'
                     }
-                    local on_parts = trim("`on_parts'")
-                    if substr("`on_parts'", 1, 3) == "AND" {
-                        local on_parts = trim(substr("`on_parts'", 4, .))
+                    else if !`extra_req_`k'' & `arc_count' == 1 {
+                        di as text "NOTE: no driver-file columns come from extra table `extra_tblname_`k'' (alias `als') and it is not in extra_require(), so it is not joined."
                     }
-                    local join_clauses `"`join_clauses' LEFT JOIN `tbl_lit' AS `als' ON `on_parts'"'
+
+                    // NEW (1.9.0): extra_require()
+                    if `extra_req_`k'' {
+                        local rq "ccp_req_`k'"
+                        // the derived-table wrapper is needed only if a key
+                        // is a derived field; otherwise use the bare table
+                        local rq_tbl "`extra_tblname_`k''"
+                        forvalues d = 1/`n_derived' {
+                            if "`derived_src_`d''" == "`als'" & `: list derived_name_`d' in extra_keys_`k'' {
+                                local rq_tbl `"`tbl_lit'"'
+                            }
+                        }
+                        local rq_parts ""
+                        foreach kk of local extra_keys_`k' {
+                            local rq_parts "`rq_parts' AND `rq'.`kk' = `primary_src'.`kk'"
+                        }
+                        local rq_parts = trim(substr(trim("`rq_parts'"), 4, .))
+                        local extra_req_where `"`extra_req_where' AND EXISTS (SELECT 1 FROM `rq_tbl' AS `rq' WHERE `rq_parts')"'
+                    }
                 }
             }
 
@@ -1356,6 +1446,10 @@ program define ccp_query
             // NEW (1.4.0): add filter_file() restriction (see section 2c)
             if `has_filter' {
                 local where_parts "`where_parts' AND EXISTS (SELECT 1 FROM `filter_tbl' AS `filter_alias' WHERE `filter_cond')"
+            }
+            // NEW (1.9.0): extra_require() (built with the extra-table joins above)
+            if `"`extra_req_where'"' != "" {
+                local where_parts `"`where_parts' `extra_req_where'"'
             }
             // Strip leading AND
             local where_parts = trim("`where_parts'")
